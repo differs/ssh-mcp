@@ -17,6 +17,47 @@ operate the server conversationally.
 - `ssh_docker` - docker container management (ps / logs / start / stop / restart)
 - `ssh_service` - systemd service management (status / start / stop / restart / enable / disable / daemon-reload)
 
+## Quick start
+
+**1. Set up an ssh-agent and load your keys (do this once per boot)**
+
+```bash
+ssh-agent -a ~/.ssh/mcp-agent.sock
+SSH_AUTH_SOCK=~/.ssh/mcp-agent.sock ssh-add ~/.ssh/id_rsa   # prompts for passphrase if any
+```
+
+To keep the agent alive across terminals and reboots, add this to `~/.bashrc`
+(it starts the agent and re-adds the key only when needed):
+
+```bash
+if [ -S "$HOME/.ssh/mcp-agent.sock" ] && SSH_AUTH_SOCK="$HOME/.ssh/mcp-agent.sock" ssh-add -l >/dev/null 2>&1; then
+    :
+else
+    [ -S "$HOME/.ssh/mcp-agent.sock" ] || ssh-agent -a "$HOME/.ssh/mcp-agent.sock" >/dev/null 2>&1
+    SSH_AUTH_SOCK="$HOME/.ssh/mcp-agent.sock" ssh-add "$HOME/.ssh/id_rsa" 2>/dev/null
+fi
+```
+
+**2. Configure the MCP server** (Crush `crushrc` example)
+
+One entry per server in `SSH_MCP_HOSTS` (`alias=host:user:key[:port]`,
+comma-separated). Leave the key field **empty** for agent-only auth, or set a
+key file path to allow a fallback. `SSH_MCP_AGENT_SOCK` points at the agent
+from step 1 so a broken system keyring is never used:
+
+```bash
+mcp add ssh --type stdio --command /path/to/ssh-mcp \
+  --env SSH_MCP_HOSTS 'contab=example.com:root:,vps2=203.0.113.7:root:/home/user/.ssh/vps2_key' \
+  --env SSH_MCP_AGENT_SOCK /home/user/.ssh/mcp-agent.sock
+```
+
+**3. Restart the MCP client, then use it**
+
+- `ssh_info` lists every host (alias, address, connection state, actual auth method).
+- Pass `host: "alias"` to any tool to target a specific server; omit it when only one host is configured.
+- Add a server: append `,newalias=host:user:key[:port]` to `SSH_MCP_HOSTS`.
+- Remove a server: delete its entry, then restart.
+
 ## Configuration
 
 All settings come from environment variables; nothing is hardcoded:
