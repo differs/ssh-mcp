@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "ssh-mcp";
-const SERVER_VERSION: &str = "0.3.0";
+const SERVER_VERSION: &str = "0.3.1";
 const READ_LIMIT: usize = 1_000_000;
 const OUT_LIMIT: usize = 200_000;
 
@@ -31,6 +31,7 @@ struct Config {
     connect_timeout: u64,
     default_timeout: u64,
     agent: bool,
+    agent_sock: Option<String>,
 }
 
 fn agent_alive(sock: &str) -> bool {
@@ -117,9 +118,10 @@ impl Config {
         let default_timeout = env::var("SSH_MCP_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
         let agent = match env::var("SSH_MCP_AGENT") {
             Ok(v) => v != "0",
-            Err(_) => env::var("SSH_AUTH_SOCK").is_ok(),
+            Err(_) => env::var("SSH_AUTH_SOCK").is_ok() || env::var("SSH_MCP_AGENT_SOCK").is_ok(),
         };
-        Ok(Config { hosts, connect_timeout, default_timeout, agent })
+        let agent_sock = env::var("SSH_MCP_AGENT_SOCK").ok();
+        Ok(Config { hosts, connect_timeout, default_timeout, agent, agent_sock })
     }
 }
 
@@ -174,13 +176,23 @@ fn resolve_host(cfg: &Config, name: Option<&str>) -> Result<HostConfig, String> 
     }
 }
 
+fn agent_socket(cfg: &Config) -> Option<String> {
+    cfg.agent_sock
+        .clone()
+        .or_else(|| env::var("SSH_AUTH_SOCK").ok())
+}
+
 fn authenticate(sess: &mut Session, hc: &HostConfig, cfg: &Config) -> Result<&'static str, String> {
-    if cfg.agent && env::var("SSH_AUTH_SOCK").is_ok() {
+    let agent_ok = cfg.agent
+        && agent_socket(cfg)
+            .map(|s| agent_alive(&s))
+            .unwrap_or(false);
+    if agent_ok {
         if sess.userauth_agent(&hc.user).is_ok() {
             return Ok("agent");
         }
     }
-    if hc.key.exists() {
+    if !hc.key.as_os_str().is_empty() && hc.key.exists() {
         sess.userauth_pubkey_file(&hc.user, None, &hc.key, None)
             .map_err(|e| format!("auth as {} with key {}: {e}", hc.user, hc.key.display()))?;
         if !sess.authenticated() {
@@ -1172,7 +1184,7 @@ fn handle(ctx: &Ctx, raw: &str) -> Option<Value> {
 }
 
 fn main() {
-    let mut cfg = match Config::from_env() {
+    let cfg = match Config::from_env() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ssh-mcp config error: {e}");
@@ -1180,14 +1192,15 @@ fn main() {
         }
     };
     if cfg.agent {
-        match env::var("SSH_AUTH_SOCK") {
-            Ok(sock) => {
+        match agent_socket(&cfg) {
+            Some(sock) => {
                 if !agent_alive(&sock) {
-                    eprintln!("ssh-mcp: ssh-agent at {sock} is unresponsive; falling back to key file auth");
-                    cfg.agent = false;
+                    eprintln!("ssh-mcp: warning: ssh-agent at {sock} is unresponsive; agent auth will fail until it recovers");
+                } else if cfg.agent_sock.is_some() {
+                    env::set_var("SSH_AUTH_SOCK", &sock);
                 }
             }
-            Err(_) => cfg.agent = false,
+            None => eprintln!("ssh-mcp: warning: no ssh-agent socket configured (SSH_MCP_AGENT_SOCK or SSH_AUTH_SOCK); agent auth unavailable"),
         }
     }
     let ctx = Ctx {

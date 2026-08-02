@@ -30,11 +30,32 @@ All settings come from environment variables; nothing is hardcoded:
 | `SSH_MCP_PORT` | `22` | SSH port |
 | `SSH_MCP_CONNECT_TIMEOUT` | `15` | Connect timeout (seconds) |
 | `SSH_MCP_TIMEOUT` | `120` | Default command timeout (seconds) |
-| `SSH_MCP_AGENT` | auto | Use `ssh-agent` (`SSH_AUTH_SOCK`) before falling back to the key file; set `0` to disable |
+| `SSH_MCP_AGENT` | auto | Use `ssh-agent` before falling back to the key file; set `0` to disable |
+| `SSH_MCP_AGENT_SOCK` | - | Explicit ssh-agent socket path; when set, `SSH_AUTH_SOCK` is overridden so agent auth uses this agent |
 
 Authentication prefers `ssh-agent`, so the private key never needs to be
 exposed to the MCP server or the conversation. A key file is used as a
-fallback when the agent is unavailable.
+fallback when the agent is unavailable. The agent socket is probed with a
+short timeout before every connection, so a wedged agent (e.g. a broken
+GNOME keyring) degrades to the key file instead of hanging forever.
+
+### Agent-only mode (no key path in config)
+
+Leave the key field empty in `SSH_MCP_HOSTS` and point the server at a
+dedicated agent socket. Nothing about the private key (path or contents)
+appears in any config file:
+
+```bash
+SSH_MCP_HOSTS='contab=example.com:root:' \
+SSH_MCP_AGENT_SOCK=/home/user/.ssh/mcp-agent.sock \
+  ./target/release/ssh-mcp
+```
+
+```bash
+# one-time agent setup (or add to ~/.bashrc to keep it alive)
+ssh-agent -a ~/.ssh/mcp-agent.sock
+SSH_AUTH_SOCK=~/.ssh/mcp-agent.sock ssh-add ~/.ssh/id_rsa
+```
 
 ## Build
 
