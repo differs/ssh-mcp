@@ -33,8 +33,28 @@ struct Config {
     agent: bool,
 }
 
-fn expand_tilde(p: &str) -> PathBuf {
-    let home = env::var("HOME")
+fn agent_alive(sock: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        let Ok(mut s) = UnixStream::connect(sock) else { return false };
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
+        let req = [0u8, 0, 0, 5, 11, 0, 0, 0, 0];
+        if s.write_all(&req).is_err() {
+            return false;
+        }
+        let mut buf = [0u8; 8];
+        s.read_exact(&mut buf).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn expand_tilde(p: &str) -> PathBuf {    let home = env::var("HOME")
         .or_else(|_| env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".to_string());
     if p == "~" {
@@ -116,9 +136,14 @@ struct ShellSession {
     seq: u64,
 }
 
+struct SessionSlot {
+    sess: Session,
+    method: String,
+}
+
 struct Ctx {
     cfg: Config,
-    sessions: Mutex<HashMap<String, Arc<Mutex<Option<Session>>>>>,
+    sessions: Mutex<HashMap<String, Arc<Mutex<Option<SessionSlot>>>>>,
     forwards: Arc<Mutex<Vec<Forward>>>,
     shells: Mutex<HashMap<String, Arc<Mutex<Option<ShellSession>>>>>,
     next_id: AtomicU64,
@@ -149,10 +174,10 @@ fn resolve_host(cfg: &Config, name: Option<&str>) -> Result<HostConfig, String> 
     }
 }
 
-fn authenticate(sess: &mut Session, hc: &HostConfig, cfg: &Config) -> Result<(), String> {
+fn authenticate(sess: &mut Session, hc: &HostConfig, cfg: &Config) -> Result<&'static str, String> {
     if cfg.agent && env::var("SSH_AUTH_SOCK").is_ok() {
         if sess.userauth_agent(&hc.user).is_ok() {
-            return Ok(());
+            return Ok("agent");
         }
     }
     if hc.key.exists() {
@@ -161,15 +186,15 @@ fn authenticate(sess: &mut Session, hc: &HostConfig, cfg: &Config) -> Result<(),
         if !sess.authenticated() {
             return Err("key authentication failed".to_string());
         }
-        return Ok(());
+        return Ok("keyfile");
     }
     if sess.authenticated() {
-        return Ok(());
+        return Ok("none");
     }
     Err("no usable authentication method (no agent, key file missing)".to_string())
 }
 
-fn connect(hc: &HostConfig, cfg: &Config) -> Result<Session, String> {
+fn connect(hc: &HostConfig, cfg: &Config) -> Result<(Session, &'static str), String> {
     let addr = format!("{}:{}", hc.host, hc.port);
     let tcp = TcpStream::connect(&addr).map_err(|e| format!("connect {addr}: {e}"))?;
     tcp.set_read_timeout(Some(Duration::from_secs(cfg.connect_timeout)))
@@ -179,8 +204,8 @@ fn connect(hc: &HostConfig, cfg: &Config) -> Result<Session, String> {
     let mut sess = Session::new().map_err(|e| format!("create session: {e}"))?;
     sess.set_tcp_stream(tcp);
     sess.handshake().map_err(|e| format!("handshake: {e}"))?;
-    authenticate(&mut sess, hc, cfg)?;
-    Ok(sess)
+    let method = authenticate(&mut sess, hc, cfg)?;
+    Ok((sess, method))
 }
 
 fn is_fatal_err(e: &str) -> bool {
@@ -206,10 +231,11 @@ where
     };
     let mut guard = slot.lock().unwrap();
     if guard.is_none() {
-        *guard = Some(connect(&hc, &ctx.cfg)?);
+        let (sess, method) = connect(&hc, &ctx.cfg)?;
+        *guard = Some(SessionSlot { sess, method: method.to_string() });
     }
-    let sess = guard.as_mut().unwrap();
-    let res = f(sess);
+    let slot_inner = guard.as_mut().unwrap();
+    let res = f(&mut slot_inner.sess);
     if let Err(e) = &res {
         if is_fatal_err(e) {
             *guard = None;
@@ -305,7 +331,7 @@ fn mtime_secs(t: SystemTime) -> u64 {
 
 fn relay_conn(hc: HostConfig, cfg: Config, stream: TcpStream, remote_host: &str, remote_port: u16) {
     let _ = stream.set_nonblocking(true);
-    let sess = match connect(&hc, &cfg) {
+    let (sess, _method) = match connect(&hc, &cfg) {
         Ok(s) => s,
         Err(_) => return,
     };
@@ -421,7 +447,7 @@ fn shell_start(ctx: &Ctx, host_name: &str) -> Result<String, String> {
             return Err(format!("a shell is already running on '{}'; close it first with ssh_shell close", hc.name));
         }
     }
-    let sess = connect(&hc, &ctx.cfg)?;
+    let (sess, _method) = connect(&hc, &ctx.cfg)?;
     let mut chan = sess
         .channel_session()
         .map_err(|e| format!("open channel: {e}"))?;
@@ -704,11 +730,27 @@ fn tool_list_dir(ctx: &Ctx, args: &Value) -> Result<String, String> {
 }
 
 fn tool_info(ctx: &Ctx) -> Result<String, String> {
+    let sessions = ctx.sessions.lock().unwrap();
     let mut hosts_info = Vec::new();
     for hc in &ctx.cfg.hosts {
-        let uname = with_session(ctx, &hc.name, |sess| exec(sess, "uname -a", ctx.cfg.default_timeout))
-            .map(|r| r.stdout.trim().to_string())
-            .unwrap_or_else(|e| format!("(uname failed: {e})"));
+        let slot = sessions.get(&hc.name).cloned();
+        let (connected, auth_method) = match slot {
+            Some(s) => {
+                let g = s.lock().unwrap();
+                match g.as_ref() {
+                    Some(slot) => (true, Some(slot.method.clone())),
+                    None => (false, None),
+                }
+            }
+            None => (false, None),
+        };
+        let uname = if connected {
+            with_session(ctx, &hc.name, |sess| exec(sess, "uname -a", ctx.cfg.default_timeout))
+                .map(|r| r.stdout.trim().to_string())
+                .unwrap_or_else(|e| format!("(uname failed: {e})"))
+        } else {
+            "(not connected yet)".to_string()
+        };
         let shell = ctx
             .shells
             .lock()
@@ -722,10 +764,13 @@ fn tool_info(ctx: &Ctx) -> Result<String, String> {
             "user": hc.user,
             "port": hc.port,
             "key": hc.key.display().to_string(),
+            "connected": connected,
+            "auth_method": auth_method,
             "remote": uname,
             "shell_running": shell,
         }));
     }
+    drop(sessions);
     let forwards = ctx
         .forwards
         .lock()
@@ -733,13 +778,7 @@ fn tool_info(ctx: &Ctx) -> Result<String, String> {
         .iter()
         .map(|f| json!({"id": f.id, "label": f.label}))
         .collect::<Vec<_>>();
-    let auth = if ctx.cfg.agent && env::var("SSH_AUTH_SOCK").is_ok() {
-        "agent"
-    } else {
-        "keyfile"
-    };
     Ok(serde_json::to_string_pretty(&json!({
-        "auth": auth,
         "hosts": hosts_info,
         "active_forwards": forwards,
     }))
@@ -1133,13 +1172,24 @@ fn handle(ctx: &Ctx, raw: &str) -> Option<Value> {
 }
 
 fn main() {
-    let cfg = match Config::from_env() {
+    let mut cfg = match Config::from_env() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ssh-mcp config error: {e}");
             std::process::exit(1);
         }
     };
+    if cfg.agent {
+        match env::var("SSH_AUTH_SOCK") {
+            Ok(sock) => {
+                if !agent_alive(&sock) {
+                    eprintln!("ssh-mcp: ssh-agent at {sock} is unresponsive; falling back to key file auth");
+                    cfg.agent = false;
+                }
+            }
+            Err(_) => cfg.agent = false,
+        }
+    }
     let ctx = Ctx {
         cfg,
         sessions: Mutex::new(HashMap::new()),
