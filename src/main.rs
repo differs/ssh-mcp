@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
 use ssh2::Session;
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -11,35 +12,25 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "ssh-mcp";
-const SERVER_VERSION: &str = "0.2.0";
+const SERVER_VERSION: &str = "0.3.0";
 const READ_LIMIT: usize = 1_000_000;
 const OUT_LIMIT: usize = 200_000;
 
 #[derive(Clone)]
-struct Config {
+struct HostConfig {
+    name: String,
     host: String,
     user: String,
     key: PathBuf,
     port: u16,
+}
+
+#[derive(Clone)]
+struct Config {
+    hosts: Vec<HostConfig>,
     connect_timeout: u64,
     default_timeout: u64,
     agent: bool,
-}
-
-impl Config {
-    fn from_env() -> Result<Config, String> {
-        let host = env::var("SSH_MCP_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
-        let user = env::var("SSH_MCP_USER").unwrap_or_else(|_| "root".to_string());
-        let key = expand_tilde(&env::var("SSH_MCP_KEY").unwrap_or_else(|_| "~/.ssh/id_rsa".to_string()));
-        let port = env::var("SSH_MCP_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(22);
-        let connect_timeout = env::var("SSH_MCP_CONNECT_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(15);
-        let default_timeout = env::var("SSH_MCP_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
-        let agent = match env::var("SSH_MCP_AGENT") {
-            Ok(v) => v != "0",
-            Err(_) => env::var("SSH_AUTH_SOCK").is_ok(),
-        };
-        Ok(Config { host, user, key, port, connect_timeout, default_timeout, agent })
-    }
 }
 
 fn expand_tilde(p: &str) -> PathBuf {
@@ -53,6 +44,63 @@ fn expand_tilde(p: &str) -> PathBuf {
         return PathBuf::from(home).join(rest);
     }
     PathBuf::from(p)
+}
+
+fn parse_hosts(raw: &str) -> Result<Vec<HostConfig>, String> {
+    let mut hosts = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (name, spec) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("invalid host entry (expected name=host:user:key[:port]): {entry}"))?;
+        let parts: Vec<&str> = spec.split(':').collect();
+        if parts.len() < 3 || parts.len() > 4 {
+            return Err(format!("invalid host spec for '{name}' (expected host:user:key[:port]): {spec}"));
+        }
+        let port = if parts.len() == 4 {
+            parts[3]
+                .parse::<u16>()
+                .map_err(|e| format!("invalid port in '{name}': {e}"))?
+        } else {
+            22
+        };
+        hosts.push(HostConfig {
+            name: name.to_string(),
+            host: parts[0].to_string(),
+            user: parts[1].to_string(),
+            key: expand_tilde(parts[2]),
+            port,
+        });
+    }
+    if hosts.is_empty() {
+        return Err("no hosts parsed from SSH_MCP_HOSTS".to_string());
+    }
+    Ok(hosts)
+}
+
+impl Config {
+    fn from_env() -> Result<Config, String> {
+        let hosts = match env::var("SSH_MCP_HOSTS") {
+            Ok(raw) => parse_hosts(&raw)?,
+            Err(_) => {
+                let host = env::var("SSH_MCP_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+                let user = env::var("SSH_MCP_USER").unwrap_or_else(|_| "root".to_string());
+                let key = expand_tilde(&env::var("SSH_MCP_KEY").unwrap_or_else(|_| "~/.ssh/id_rsa".to_string()));
+                let port = env::var("SSH_MCP_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(22);
+                vec![HostConfig { name: "default".to_string(), host, user, key, port }]
+            }
+        };
+        let connect_timeout = env::var("SSH_MCP_CONNECT_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(15);
+        let default_timeout = env::var("SSH_MCP_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+        let agent = match env::var("SSH_MCP_AGENT") {
+            Ok(v) => v != "0",
+            Err(_) => env::var("SSH_AUTH_SOCK").is_ok(),
+        };
+        Ok(Config { hosts, connect_timeout, default_timeout, agent })
+    }
 }
 
 struct Forward {
@@ -70,21 +118,46 @@ struct ShellSession {
 
 struct Ctx {
     cfg: Config,
-    sess: Arc<Mutex<Option<Session>>>,
+    sessions: Mutex<HashMap<String, Arc<Mutex<Option<Session>>>>>,
     forwards: Arc<Mutex<Vec<Forward>>>,
-    shell: Arc<Mutex<Option<ShellSession>>>,
+    shells: Mutex<HashMap<String, Arc<Mutex<Option<ShellSession>>>>>,
     next_id: AtomicU64,
 }
 
-fn authenticate(sess: &mut Session, cfg: &Config) -> Result<(), String> {
+fn resolve_host(cfg: &Config, name: Option<&str>) -> Result<HostConfig, String> {
+    let names = || {
+        let n: Vec<&str> = cfg.hosts.iter().map(|h| h.name.as_str()).collect();
+        n.join(", ")
+    };
+    match name {
+        None | Some("") => {
+            if cfg.hosts.len() == 1 {
+                Ok(cfg.hosts[0].clone())
+            } else {
+                Err(format!(
+                    "multiple hosts configured; pass the 'host' argument (available: {})",
+                    names()
+                ))
+            }
+        }
+        Some(n) => cfg
+            .hosts
+            .iter()
+            .find(|h| h.name == n)
+            .cloned()
+            .ok_or_else(|| format!("unknown host '{n}' (available: {})", names())),
+    }
+}
+
+fn authenticate(sess: &mut Session, hc: &HostConfig, cfg: &Config) -> Result<(), String> {
     if cfg.agent && env::var("SSH_AUTH_SOCK").is_ok() {
-        if sess.userauth_agent(&cfg.user).is_ok() {
+        if sess.userauth_agent(&hc.user).is_ok() {
             return Ok(());
         }
     }
-    if cfg.key.exists() {
-        sess.userauth_pubkey_file(&cfg.user, None, &cfg.key, None)
-            .map_err(|e| format!("auth as {} with key {}: {e}", cfg.user, cfg.key.display()))?;
+    if hc.key.exists() {
+        sess.userauth_pubkey_file(&hc.user, None, &hc.key, None)
+            .map_err(|e| format!("auth as {} with key {}: {e}", hc.user, hc.key.display()))?;
         if !sess.authenticated() {
             return Err("key authentication failed".to_string());
         }
@@ -96,8 +169,8 @@ fn authenticate(sess: &mut Session, cfg: &Config) -> Result<(), String> {
     Err("no usable authentication method (no agent, key file missing)".to_string())
 }
 
-fn connect(cfg: &Config) -> Result<Session, String> {
-    let addr = format!("{}:{}", cfg.host, cfg.port);
+fn connect(hc: &HostConfig, cfg: &Config) -> Result<Session, String> {
+    let addr = format!("{}:{}", hc.host, hc.port);
     let tcp = TcpStream::connect(&addr).map_err(|e| format!("connect {addr}: {e}"))?;
     tcp.set_read_timeout(Some(Duration::from_secs(cfg.connect_timeout)))
         .map_err(|e| format!("set read timeout: {e}"))?;
@@ -106,7 +179,7 @@ fn connect(cfg: &Config) -> Result<Session, String> {
     let mut sess = Session::new().map_err(|e| format!("create session: {e}"))?;
     sess.set_tcp_stream(tcp);
     sess.handshake().map_err(|e| format!("handshake: {e}"))?;
-    authenticate(&mut sess, cfg)?;
+    authenticate(&mut sess, hc, cfg)?;
     Ok(sess)
 }
 
@@ -120,13 +193,20 @@ fn is_fatal_err(e: &str) -> bool {
     .any(|k| lower.contains(k))
 }
 
-fn with_session<F, T>(ctx: &Ctx, f: F) -> Result<T, String>
+fn with_session<F, T>(ctx: &Ctx, host_name: &str, f: F) -> Result<T, String>
 where
     F: FnOnce(&mut Session) -> Result<T, String>,
 {
-    let mut guard = ctx.sess.lock().unwrap();
+    let hc = resolve_host(&ctx.cfg, if host_name.is_empty() { None } else { Some(host_name) })?;
+    let slot = {
+        let mut map = ctx.sessions.lock().unwrap();
+        map.entry(hc.name.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone()
+    };
+    let mut guard = slot.lock().unwrap();
     if guard.is_none() {
-        *guard = Some(connect(&ctx.cfg)?);
+        *guard = Some(connect(&hc, &ctx.cfg)?);
     }
     let sess = guard.as_mut().unwrap();
     let res = f(sess);
@@ -223,9 +303,9 @@ fn mtime_secs(t: SystemTime) -> u64 {
 
 // ---------- port forward ----------
 
-fn relay_conn(cfg: Config, stream: TcpStream, remote_host: &str, remote_port: u16) {
+fn relay_conn(hc: HostConfig, cfg: Config, stream: TcpStream, remote_host: &str, remote_port: u16) {
     let _ = stream.set_nonblocking(true);
-    let sess = match connect(&cfg) {
+    let sess = match connect(&hc, &cfg) {
         Ok(s) => s,
         Err(_) => return,
     };
@@ -282,14 +362,15 @@ fn relay_conn(cfg: Config, stream: TcpStream, remote_host: &str, remote_port: u1
     }
 }
 
-fn start_forward(ctx: &Ctx, local_port: u16, remote_host: &str, remote_port: u16) -> Result<u64, String> {
+fn start_forward(ctx: &Ctx, host_name: &str, local_port: u16, remote_host: &str, remote_port: u16) -> Result<u64, String> {
+    let hc = resolve_host(&ctx.cfg, if host_name.is_empty() { None } else { Some(host_name) })?;
     let listener = TcpListener::bind(("127.0.0.1", local_port))
         .map_err(|e| format!("bind 127.0.0.1:{local_port}: {e}"))?;
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("set nonblocking: {e}"))?;
     let id = ctx.next_id.fetch_add(1, Ordering::SeqCst);
-    let label = format!("{local_port}:{remote_host}:{remote_port}");
+    let label = format!("{} [{local_port}:{remote_host}:{remote_port}]", hc.name);
     let stop = Arc::new(AtomicBool::new(false));
     ctx.forwards
         .lock()
@@ -302,8 +383,9 @@ fn start_forward(ctx: &Ctx, local_port: u16, remote_host: &str, remote_port: u16
             match listener.accept() {
                 Ok((stream, _)) => {
                     let cfg = cfg.clone();
+                    let hc = hc.clone();
                     let rh = rh.clone();
-                    std::thread::spawn(move || relay_conn(cfg, stream, &rh, remote_port));
+                    std::thread::spawn(move || relay_conn(hc, cfg, stream, &rh, remote_port));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(10));
@@ -325,26 +407,39 @@ fn stop_forward(ctx: &Ctx, id: u64) -> Result<(), String> {
 
 // ---------- persistent shell ----------
 
-fn shell_start(ctx: &Ctx) -> Result<String, String> {
-    let mut guard = ctx.shell.lock().unwrap();
+fn shell_start(ctx: &Ctx, host_name: &str) -> Result<String, String> {
+    let hc = resolve_host(&ctx.cfg, if host_name.is_empty() { None } else { Some(host_name) })?;
+    let slot = {
+        let mut map = ctx.shells.lock().unwrap();
+        map.entry(hc.name.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone()
+    };
+    let mut guard = slot.lock().unwrap();
     if let Some(ss) = guard.as_ref() {
         if ss.chan.is_some() {
-            return Err("a shell is already running; close it first with ssh_shell_close".to_string());
+            return Err(format!("a shell is already running on '{}'; close it first with ssh_shell close", hc.name));
         }
     }
-    let sess = connect(&ctx.cfg)?;
+    let sess = connect(&hc, &ctx.cfg)?;
     let mut chan = sess
         .channel_session()
         .map_err(|e| format!("open channel: {e}"))?;
     chan.exec("bash")
         .map_err(|e| format!("start bash: {e}"))?;
     *guard = Some(ShellSession { sess, chan: Some(chan), seq: 1 });
-    Ok(serde_json::to_string_pretty(&json!({"status": "started"})).unwrap_or_default())
+    Ok(serde_json::to_string_pretty(&json!({"status": "started", "host": hc.name})).unwrap_or_default())
 }
 
-fn shell_send(ctx: &Ctx, command: &str, timeout: u64) -> Result<String, String> {
-    let mut guard = ctx.shell.lock().unwrap();
-    let ss = guard.as_mut().ok_or("no shell running; start one with ssh_shell_start")?;
+fn shell_send(ctx: &Ctx, host_name: &str, command: &str, timeout: u64) -> Result<String, String> {
+    let hc = resolve_host(&ctx.cfg, if host_name.is_empty() { None } else { Some(host_name) })?;
+    let slot = {
+        let map = ctx.shells.lock().unwrap();
+        map.get(&hc.name).cloned()
+    }
+    .ok_or_else(|| format!("no shell running on '{}'; start one with ssh_shell start", hc.name))?;
+    let mut guard = slot.lock().unwrap();
+    let ss = guard.as_mut().ok_or("no shell running; start one with ssh_shell start")?;
     let mut chan = ss.chan.take().ok_or("shell is busy with a previous command (timeout?); close and restart")?;
     let marker = format!("__SSH_MCP_DONE_{}__", ss.seq);
     ss.seq += 1;
@@ -377,20 +472,22 @@ fn shell_send(ctx: &Ctx, command: &str, timeout: u64) -> Result<String, String> 
             ss.chan = Some(chan);
             let cut = out.find(&marker).unwrap_or(out.len());
             let result = out[..cut].trim_end().to_string();
-            Ok(serde_json::to_string_pretty(&json!({"output": result})).unwrap_or_default())
+            Ok(serde_json::to_string_pretty(&json!({"host": hc.name, "output": result})).unwrap_or_default())
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             ss.chan = None;
-            Err(format!("shell command timed out after {timeout}s; shell is now stuck, use ssh_shell_close then ssh_shell_start"))
+            Err(format!("shell command timed out after {timeout}s; shell on '{}' is now stuck, use ssh_shell close then ssh_shell start", hc.name))
         }
         Err(_) => Err("shell channel closed unexpectedly".to_string()),
     }
 }
 
-fn shell_close(ctx: &Ctx) -> Result<String, String> {
-    let mut guard = ctx.shell.lock().unwrap();
-    guard.take();
-    Ok(serde_json::to_string_pretty(&json!({"status": "closed"})).unwrap_or_default())
+fn shell_close(ctx: &Ctx, host_name: &str) -> Result<String, String> {
+    let hc = resolve_host(&ctx.cfg, if host_name.is_empty() { None } else { Some(host_name) })?;
+    if let Some(slot) = ctx.shells.lock().unwrap().get(&hc.name).cloned() {
+        slot.lock().unwrap().take();
+    }
+    Ok(serde_json::to_string_pretty(&json!({"status": "closed", "host": hc.name})).unwrap_or_default())
 }
 
 // ---------- directory sync ----------
@@ -457,7 +554,6 @@ fn sync_down(sftp: &ssh2::Sftp, local_root: &Path, remote_root: &str, stats: &mu
         let entries = sftp
             .readdir(Path::new(&remote_dir))
             .map_err(|e| format!("readdir {remote_dir}: {e}"))?;
-        let _ = remote_dir;
         for (name, stat) in entries {
             let local_path = local_dir.join(name.file_name().unwrap_or(name.as_os_str()));
             let remote_path = format!("{remote_dir}/{}", name.file_name().unwrap_or(name.as_os_str()).to_string_lossy());
@@ -497,7 +593,12 @@ fn sync_down(sftp: &ssh2::Sftp, local_root: &Path, remote_root: &str, stats: &mu
 
 // ---------- tools ----------
 
+fn host_arg(args: &Value) -> String {
+    args.get("host").and_then(|v| v.as_str()).unwrap_or("").to_string()
+}
+
 fn tool_run(ctx: &Ctx, args: &Value) -> Result<String, String> {
+    let host = host_arg(args);
     let command = args
         .get("command")
         .and_then(|v| v.as_str())
@@ -508,30 +609,29 @@ fn tool_run(ctx: &Ctx, args: &Value) -> Result<String, String> {
         .and_then(|v| v.as_u64())
         .unwrap_or(ctx.cfg.default_timeout)
         .min(600);
-    let res = with_session(ctx, |sess| exec(sess, &command, timeout))?;
+    let res = with_session(ctx, &host, |sess| exec(sess, &command, timeout))?;
     let mut out = res.stdout;
     let mut err = res.stderr;
     cap(&mut out, OUT_LIMIT);
     cap(&mut err, OUT_LIMIT);
     Ok(serde_json::to_string_pretty(&json!({
-        "exit_code": res.exit_code,
-        "stdout": out,
-        "stderr": err,
+        "host": host, "exit_code": res.exit_code, "stdout": out, "stderr": err,
     }))
     .unwrap_or_default())
 }
 
 fn tool_read_file(ctx: &Ctx, args: &Value) -> Result<String, String> {
+    let host = host_arg(args);
     let path = args
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "missing required argument: path".to_string())?
         .to_string();
     let encoding = args.get("encoding").and_then(|v| v.as_str()).unwrap_or("text").to_string();
-    with_session(ctx, |sess| read_remote_file(sess, &path, &encoding))
+    with_session(ctx, &host, |sess| read_remote_file(sess, &path, &encoding, &host))
 }
 
-fn read_remote_file(sess: &mut Session, path: &str, encoding: &str) -> Result<String, String> {
+fn read_remote_file(sess: &mut Session, path: &str, encoding: &str, host: &str) -> Result<String, String> {
     let sftp = sess.sftp().map_err(|e| format!("sftp init: {e}"))?;
     let f = sftp
         .open(Path::new(path))
@@ -545,13 +645,13 @@ fn read_remote_file(sess: &mut Session, path: &str, encoding: &str) -> Result<St
     data.truncate(READ_LIMIT);
     if encoding == "base64" {
         return Ok(serde_json::to_string_pretty(&json!({
-            "path": path, "truncated": truncated, "encoding": "base64", "content": b64_encode(&data)
+            "host": host, "path": path, "truncated": truncated, "encoding": "base64", "content": b64_encode(&data)
         }))
         .unwrap_or_default());
     }
     match String::from_utf8(data) {
         Ok(content) => Ok(serde_json::to_string_pretty(&json!({
-            "path": path, "truncated": truncated, "encoding": "text", "content": content
+            "host": host, "path": path, "truncated": truncated, "encoding": "text", "content": content
         }))
         .unwrap_or_default()),
         Err(_) => Err("file is not valid UTF-8 text, retry with encoding=base64".to_string()),
@@ -559,6 +659,7 @@ fn read_remote_file(sess: &mut Session, path: &str, encoding: &str) -> Result<St
 }
 
 fn tool_write_file(ctx: &Ctx, args: &Value) -> Result<String, String> {
+    let host = host_arg(args);
     let path = args
         .get("path")
         .and_then(|v| v.as_str())
@@ -575,8 +676,8 @@ fn tool_write_file(ctx: &Ctx, args: &Value) -> Result<String, String> {
     } else {
         content.into_bytes()
     };
-    let n = with_session(ctx, |sess| write_remote_file(sess, &path, &data))?;
-    Ok(serde_json::to_string_pretty(&json!({"path": path, "bytes_written": n})).unwrap_or_default())
+    let n = with_session(ctx, &host, |sess| write_remote_file(sess, &path, &data))?;
+    Ok(serde_json::to_string_pretty(&json!({"host": host, "path": path, "bytes_written": n})).unwrap_or_default())
 }
 
 fn write_remote_file(sess: &mut Session, path: &str, data: &[u8]) -> Result<usize, String> {
@@ -590,51 +691,57 @@ fn write_remote_file(sess: &mut Session, path: &str, data: &[u8]) -> Result<usiz
 }
 
 fn tool_list_dir(ctx: &Ctx, args: &Value) -> Result<String, String> {
+    let host = host_arg(args);
     let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
     let command = format!("ls -laF --color=never {}", shell_quote(path));
-    let res = with_session(ctx, |sess| exec(sess, &command, ctx.cfg.default_timeout))?;
+    let res = with_session(ctx, &host, |sess| exec(sess, &command, ctx.cfg.default_timeout))?;
     let mut out = res.stdout;
     cap(&mut out, OUT_LIMIT);
     Ok(serde_json::to_string_pretty(&json!({
-        "path": path, "exit_code": res.exit_code, "listing": out, "stderr": res.stderr
+        "host": host, "path": path, "exit_code": res.exit_code, "listing": out, "stderr": res.stderr
     }))
     .unwrap_or_default())
 }
 
 fn tool_info(ctx: &Ctx) -> Result<String, String> {
-    let uname = with_session(ctx, |sess| exec(sess, "uname -a", ctx.cfg.default_timeout))
-        .map(|r| r.stdout.trim().to_string())
-        .unwrap_or_else(|e| format!("(uname failed: {e})"));
+    let mut hosts_info = Vec::new();
+    for hc in &ctx.cfg.hosts {
+        let uname = with_session(ctx, &hc.name, |sess| exec(sess, "uname -a", ctx.cfg.default_timeout))
+            .map(|r| r.stdout.trim().to_string())
+            .unwrap_or_else(|e| format!("(uname failed: {e})"));
+        let shell = ctx
+            .shells
+            .lock()
+            .unwrap()
+            .get(&hc.name)
+            .and_then(|s| s.lock().unwrap().as_ref().map(|ss| ss.chan.is_some()))
+            .unwrap_or(false);
+        hosts_info.push(json!({
+            "name": hc.name,
+            "host": hc.host,
+            "user": hc.user,
+            "port": hc.port,
+            "key": hc.key.display().to_string(),
+            "remote": uname,
+            "shell_running": shell,
+        }));
+    }
     let forwards = ctx
         .forwards
         .lock()
         .unwrap()
         .iter()
-        .map(|f| f.label.clone())
+        .map(|f| json!({"id": f.id, "label": f.label}))
         .collect::<Vec<_>>();
-    let shell = ctx
-        .shell
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|s| s.chan.is_some())
-        .unwrap_or(false);
     let auth = if ctx.cfg.agent && env::var("SSH_AUTH_SOCK").is_ok() {
         "agent"
-    } else if ctx.cfg.key.exists() {
-        "keyfile"
     } else {
-        "none"
+        "keyfile"
     };
     Ok(serde_json::to_string_pretty(&json!({
-        "host": ctx.cfg.host,
-        "user": ctx.cfg.user,
-        "port": ctx.cfg.port,
-        "key": ctx.cfg.key.display().to_string(),
         "auth": auth,
-        "remote": uname,
+        "hosts": hosts_info,
         "active_forwards": forwards,
-        "shell_running": shell,
     }))
     .unwrap_or_default())
 }
@@ -656,9 +763,12 @@ fn tool_forward(ctx: &Ctx, args: &Value) -> Result<String, String> {
                 .get("remote_port")
                 .and_then(|v| v.as_u64())
                 .ok_or_else(|| "missing required argument: remote_port".to_string())? as u16;
-            let id = start_forward(ctx, local_port, &remote_host, remote_port)?;
+            let host = host_arg(args);
+            let id = start_forward(ctx, &host, local_port, &remote_host, remote_port)?;
+            let hc = resolve_host(&ctx.cfg, if host.is_empty() { None } else { Some(&host) })?;
             Ok(serde_json::to_string_pretty(&json!({
-                "id": id, "label": format!("{local_port}:{remote_host}:{remote_port}"),
+                "id": id, "host": hc.name,
+                "label": format!("{} [{local_port}:{remote_host}:{remote_port}]", hc.name),
                 "listen": format!("127.0.0.1:{local_port}"),
                 "note": "connections to this local port tunnel through the server to remote_host:remote_port"
             }))
@@ -688,8 +798,9 @@ fn tool_forward(ctx: &Ctx, args: &Value) -> Result<String, String> {
 
 fn tool_shell(ctx: &Ctx, args: &Value) -> Result<String, String> {
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("start").to_string();
+    let host = host_arg(args);
     match action.as_str() {
-        "start" => shell_start(ctx),
+        "start" => shell_start(ctx, &host),
         "send" => {
             let command = args
                 .get("command")
@@ -701,14 +812,15 @@ fn tool_shell(ctx: &Ctx, args: &Value) -> Result<String, String> {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(ctx.cfg.default_timeout)
                 .min(600);
-            shell_send(ctx, &command, timeout)
+            shell_send(ctx, &host, &command, timeout)
         }
-        "close" => shell_close(ctx),
+        "close" => shell_close(ctx, &host),
         other => Err(format!("unknown action: {other} (use start|send|close)")),
     }
 }
 
 fn tool_sync(ctx: &Ctx, args: &Value) -> Result<String, String> {
+    let host = host_arg(args);
     let direction = args
         .get("direction")
         .and_then(|v| v.as_str())
@@ -723,7 +835,7 @@ fn tool_sync(ctx: &Ctx, args: &Value) -> Result<String, String> {
         .ok_or_else(|| "missing required argument: remote path".to_string())?;
     let local_path = expand_tilde(local);
     let mut stats = SyncStats { transferred: 0, skipped: 0, dirs: 0 };
-    with_session(ctx, |sess| {
+    with_session(ctx, &host, |sess| {
         let sftp = sess.sftp().map_err(|e| format!("sftp init: {e}"))?;
         if direction == "up" {
             if !local_path.is_dir() {
@@ -747,7 +859,7 @@ fn tool_sync(ctx: &Ctx, args: &Value) -> Result<String, String> {
         Ok(())
     })?;
     Ok(serde_json::to_string_pretty(&json!({
-        "direction": direction,
+        "host": host, "direction": direction,
         "local": local_path.display().to_string(),
         "remote": remote,
         "transferred": stats.transferred,
@@ -758,6 +870,7 @@ fn tool_sync(ctx: &Ctx, args: &Value) -> Result<String, String> {
 }
 
 fn tool_docker(ctx: &Ctx, args: &Value) -> Result<String, String> {
+    let host = host_arg(args);
     let action = args
         .get("action")
         .and_then(|v| v.as_str())
@@ -776,16 +889,17 @@ fn tool_docker(ctx: &Ctx, args: &Value) -> Result<String, String> {
         }
         other => return Err(format!("unknown action: {other} (use ps|logs|start|stop|restart)")),
     };
-    let res = with_session(ctx, |sess| exec(sess, &cmd, ctx.cfg.default_timeout))?;
+    let res = with_session(ctx, &host, |sess| exec(sess, &cmd, ctx.cfg.default_timeout))?;
     let mut out = res.stdout;
     cap(&mut out, OUT_LIMIT);
     Ok(serde_json::to_string_pretty(&json!({
-        "action": action, "exit_code": res.exit_code, "output": out, "stderr": res.stderr
+        "host": host, "action": action, "exit_code": res.exit_code, "output": out, "stderr": res.stderr
     }))
     .unwrap_or_default())
 }
 
 fn tool_service(ctx: &Ctx, args: &Value) -> Result<String, String> {
+    let host = host_arg(args);
     let action = args
         .get("action")
         .and_then(|v| v.as_str())
@@ -804,11 +918,11 @@ fn tool_service(ctx: &Ctx, args: &Value) -> Result<String, String> {
     } else {
         format!("systemctl {} {}", shell_quote(&action), shell_quote(service))
     };
-    let res = with_session(ctx, |sess| exec(sess, &cmd, ctx.cfg.default_timeout))?;
+    let res = with_session(ctx, &host, |sess| exec(sess, &cmd, ctx.cfg.default_timeout))?;
     let mut out = res.stdout;
     cap(&mut out, OUT_LIMIT);
     Ok(serde_json::to_string_pretty(&json!({
-        "action": action, "service": service, "exit_code": res.exit_code,
+        "host": host, "action": action, "service": service, "exit_code": res.exit_code,
         "output": out, "stderr": res.stderr
     }))
     .unwrap_or_default())
@@ -865,11 +979,13 @@ fn initialize_result() -> Value {
 }
 
 fn tools_list() -> Value {
+    let host_schema = json!({"type": "string", "description": "Host name from SSH_MCP_HOSTS; omit when only one host is configured (see ssh_info)"});
     json!({"tools": [
         {
             "name": "ssh_run",
-            "description": "Run a shell command on the remote server over SSH and return stdout, stderr and exit code. Prefer quoting paths with single quotes.",
+            "description": "Run a shell command on a remote server over SSH and return stdout, stderr and exit code. Prefer quoting paths with single quotes.",
             "inputSchema": {"type": "object", "properties": {
+                "host": host_schema.clone(),
                 "command": {"type": "string", "description": "Shell command to run"},
                 "timeout": {"type": "number", "description": "Timeout in seconds (default 120, max 600)"}
             }, "required": ["command"]}
@@ -878,6 +994,7 @@ fn tools_list() -> Value {
             "name": "ssh_read_file",
             "description": "Read a file from the remote server over SFTP. Use encoding=base64 for binary files.",
             "inputSchema": {"type": "object", "properties": {
+                "host": host_schema.clone(),
                 "path": {"type": "string", "description": "Absolute remote path"},
                 "encoding": {"type": "string", "enum": ["text", "base64"], "description": "Default text"}
             }, "required": ["path"]}
@@ -886,6 +1003,7 @@ fn tools_list() -> Value {
             "name": "ssh_write_file",
             "description": "Write content to a file on the remote server over SFTP (overwrites).",
             "inputSchema": {"type": "object", "properties": {
+                "host": host_schema.clone(),
                 "path": {"type": "string", "description": "Absolute remote path"},
                 "content": {"type": "string", "description": "File content"},
                 "encoding": {"type": "string", "enum": ["text", "base64"], "description": "Default text"}
@@ -895,18 +1013,20 @@ fn tools_list() -> Value {
             "name": "ssh_list_dir",
             "description": "List a directory on the remote server (ls -laF).",
             "inputSchema": {"type": "object", "properties": {
+                "host": host_schema.clone(),
                 "path": {"type": "string", "description": "Remote directory, default ."}
             }, "required": []}
         },
         {
             "name": "ssh_info",
-            "description": "Show the SSH connection configuration, auth method, remote OS, active forwards and shell state.",
+            "description": "Show all configured hosts, auth method, remote OS, active forwards and shell state.",
             "inputSchema": {"type": "object", "properties": {}, "required": []}
         },
         {
             "name": "ssh_forward",
             "description": "Local port forwarding (like ssh -L): listen on 127.0.0.1:local_port, tunnel connections through the server to remote_host:remote_port. Actions: add (start a forward), list (show active), stop (id from list).",
             "inputSchema": {"type": "object", "properties": {
+                "host": host_schema.clone(),
                 "action": {"type": "string", "enum": ["add", "list", "stop"], "description": "Default add"},
                 "local_port": {"type": "number", "description": "Local port to listen on (for action=add)"},
                 "remote_host": {"type": "string", "description": "Target host reachable from the server (for action=add)"},
@@ -916,8 +1036,9 @@ fn tools_list() -> Value {
         },
         {
             "name": "ssh_shell",
-            "description": "Persistent interactive bash on the server. Actions: start (spawn shell), send (run command, keep state like cd), close. One shell at a time.",
+            "description": "Persistent interactive bash on a server. Actions: start (spawn shell), send (run command, keep state like cd), close. One shell per host.",
             "inputSchema": {"type": "object", "properties": {
+                "host": host_schema.clone(),
                 "action": {"type": "string", "enum": ["start", "send", "close"], "description": "Default start"},
                 "command": {"type": "string", "description": "Command to run in the shell (for action=send)"},
                 "timeout": {"type": "number", "description": "Timeout seconds (default 120, max 600)"}
@@ -925,8 +1046,9 @@ fn tools_list() -> Value {
         },
         {
             "name": "ssh_sync",
-            "description": "Sync a directory between local machine and server over SFTP. direction=up uploads local->remote, down downloads remote->local. Only changed files (size/mtime) are transferred.",
+            "description": "Sync a directory between local machine and a server over SFTP. direction=up uploads local->remote, down downloads remote->local. Only changed files (size/mtime) are transferred.",
             "inputSchema": {"type": "object", "properties": {
+                "host": host_schema.clone(),
                 "direction": {"type": "string", "enum": ["up", "down"]},
                 "local": {"type": "string", "description": "Local directory path"},
                 "remote": {"type": "string", "description": "Remote directory path"}
@@ -934,8 +1056,9 @@ fn tools_list() -> Value {
         },
         {
             "name": "ssh_docker",
-            "description": "Docker container management on the server. Actions: ps (list all), logs (container, lines), start, stop, restart.",
+            "description": "Docker container management on a server. Actions: ps (list all), logs (container, lines), start, stop, restart.",
             "inputSchema": {"type": "object", "properties": {
+                "host": host_schema.clone(),
                 "action": {"type": "string", "enum": ["ps", "logs", "start", "stop", "restart"]},
                 "container": {"type": "string", "description": "Container name or id (required except ps)"},
                 "lines": {"type": "number", "description": "Log tail lines, default 50"}
@@ -943,8 +1066,9 @@ fn tools_list() -> Value {
         },
         {
             "name": "ssh_service",
-            "description": "systemd service management on the server. Actions: status, start, stop, restart, enable, disable, daemon-reload.",
+            "description": "systemd service management on a server. Actions: status, start, stop, restart, enable, disable, daemon-reload.",
             "inputSchema": {"type": "object", "properties": {
+                "host": host_schema.clone(),
                 "action": {"type": "string", "enum": ["status", "start", "stop", "restart", "enable", "disable", "daemon-reload"]},
                 "service": {"type": "string", "description": "Service name, e.g. AdGuardHome"}
             }, "required": ["action", "service"]}
@@ -1018,9 +1142,9 @@ fn main() {
     };
     let ctx = Ctx {
         cfg,
-        sess: Arc::new(Mutex::new(None)),
+        sessions: Mutex::new(HashMap::new()),
         forwards: Arc::new(Mutex::new(Vec::new())),
-        shell: Arc::new(Mutex::new(None)),
+        shells: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(1),
     };
     let stdin = std::io::stdin();
